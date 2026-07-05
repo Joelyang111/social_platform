@@ -1,0 +1,96 @@
+---
+title: 'Scenario Extension Introduction'
+description: 'OASIS scenario extension for KOL agents, news events, node control, and visual experiment workflows'
+---
+
+# OASIS 场景扩展介绍
+
+OASIS 原本提供了完整的社交平台模拟能力：读取用户画像，生成 `SocialAgent`，让 agent 在 Twitter-like 或 Reddit-like 平台上观察内容、调用动作工具，并把所有互动写入数据库。场景扩展层在这个基础上增加了面向实验设计的能力，让研究者可以在模拟开始前和模拟过程中主动编排事件、控制节点、调整 KOL 参数，并通过网页观察实验结果。
+
+这套扩展不替代原有 OASIS，而是作为一个新的 orchestration layer 包在原有 `OasisEnv`、`SocialAgent`、`Platform` 和 `ActionType` 之上。
+
+## What This Extension Adds
+
+<CardGroup cols={2}>
+  <Card
+    title="KOL and Ordinary Agents"
+    icon="users"
+    href="/scenario/overview#agent-roles"
+  >
+    KOL 和普通人物共用原有 `SocialAgent` 框架，只通过角色参数、活跃倍率、曝光倍率和 prompt note 做区分。
+  </Card>
+  <Card
+    title="News Events"
+    icon="newspaper"
+    href="/scenario/overview#news-events"
+  >
+    新闻事件会被投放成平台帖子，由固定系统账号 `news_source` 发布，不再只依赖初始种子内容。
+  </Card>
+  <Card
+    title="Event Queue"
+    icon="timeline"
+    href="/scenario/overview#event-queue"
+  >
+    支持按 step 或模拟时间编排事件，也支持在模拟运行中追加新事件。
+  </Card>
+  <Card
+    title="Node Control"
+    icon="sliders"
+    href="/scenario/overview#node-control"
+  >
+    使用者可以在某一时间点控制指定 agent 发帖、评论、点赞、转发或执行其他 OASIS 动作。
+  </Card>
+</CardGroup>
+
+## Design Principles
+
+### Keep the Original OASIS Agent Model
+
+KOL 不被实现成独立 agent 类型。每个 KOL 仍然是 `SocialAgent`，仍然使用同一套环境观察、LLM 决策和动作工具。区别只体现在实验层记录的角色参数，以及写入 prompt 的 KOL 行为提示。
+
+### Treat News as Platform Content
+
+新闻事件不是一个特殊的 speech event。系统会创建一个固定账号 `news_source`，新闻投放就是这个账号发一条普通平台帖子。这样后续点赞、评论、转发、引用和推荐系统都能自然复用原有平台逻辑。
+
+### Separate Control Actions from LLM Decisions
+
+同一轮模拟中，场景扩展会先执行新闻事件和节点控制事件，再让被激活的 agent 进行 LLM 决策。控制动作执行时不会提前推进模拟时钟；LLM 阶段结束后才推进一次时间。
+
+### Make Experiments Observable
+
+扩展层会把事件定义、事件执行结果、agent 角色和每轮聚合指标写入数据库。FastAPI 和网页控制台读取这些数据，用于实验前配置、运行中控制和模拟后分析。
+
+## New Workflow
+
+新的场景模拟流程可以概括为：
+
+1. 选择 OASIS 用户画像数据，例如 `data/twitter_dataset/.../*.csv`。
+2. 配置模拟步数、每步时间、推荐系统和每轮激活的 LLM agent 数量。
+3. 配置 KOL 比例、粉丝范围、活跃倍率、曝光倍率和发帖倾向。
+4. 编排新闻事件和节点控制事件。
+5. 启动 `ScenarioRunner` 或 FastAPI 服务。
+6. 每轮执行事件队列、节点控制、LLM 行为和指标采集。
+7. 通过 SQLite 数据库、API 或网页控制台查看结果。
+
+## Main Entry Points
+
+| Entry | File | Purpose |
+| --- | --- | --- |
+| Python runner | `oasis/scenario/runner.py` | 在代码中创建和运行场景实验 |
+| Config objects | `oasis/scenario/config.py` | 定义模拟参数、KOL 参数和事件 |
+| FastAPI app | `oasis/scenario/api.py` | 提供网页和外部系统调用的 HTTP API |
+| CLI example | `examples/scenario_event_simulation.py` | 快速运行一个带新闻和节点控制的示例 |
+| Web console | `web/scenario-console` | 配置、运行、控制和分析场景实验 |
+
+## When to Use It
+
+使用原始 OASIS API 更适合低层自定义，例如你想直接构造 agent graph、platform 和 actions。
+
+使用场景扩展层更适合这些任务：
+
+- 比较不同新闻投放时机对传播的影响
+- 观察 KOL 参数变化对互动量、转发量和帖子数量的影响
+- 在指定 step 控制某个 agent 发声，再观察后续扩散
+- 用网页配置实验并实时查看模拟进度
+- 把实验配置、事件执行日志和聚合指标保存成可复现实验记录
+

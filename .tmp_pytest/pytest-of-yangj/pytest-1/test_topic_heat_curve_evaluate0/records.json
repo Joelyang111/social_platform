@@ -1,0 +1,1 @@
+{"records": [{"person_id": "person_kol_aligned", "source_ids": {"kol_ids": ["kol_aligned"]}, "identity": {"name": "Aligned Expert"}, "matching_statements": [{"content": "Respiratory risk from black rain is a public health concern.", "topic": "black_rain_health", "date": "2026-01-01"}], "legacy_user_id": "kol_aligned"}]}

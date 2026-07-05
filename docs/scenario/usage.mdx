@@ -1,0 +1,328 @@
+---
+title: 'Scenario Extension Usage'
+description: 'How to run the OASIS scenario extension from CLI, Python, API, and the web console'
+---
+
+# 场景扩展使用说明
+
+这页说明如何使用 OASIS 场景扩展完成一次带 KOL、新闻事件、节点控制和可视化分析的模拟。
+
+## 1. Prepare the Environment
+
+OASIS 当前要求 Python `>=3.10,<3.12`。如果系统默认 `python3` 是 3.12 或更高版本，请先切换到 Python 3.10/3.11。
+
+建议在仓库根目录创建并激活虚拟环境：
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -U pip setuptools
+python -m pip install -e .
+```
+
+如果你的机器没有 `python3.11`，也可以使用 `python3.10`。安装依赖时建议使用 `python -m pip`，避免调用到系统 Python 3.12 的 `pip`。
+
+如果要使用网页控制台，还需要安装前端依赖：
+
+```bash
+cd web/scenario-console
+npm install
+```
+
+## 2. Choose a Model
+
+场景扩展默认会调用 OASIS 的本地模型配置：
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `OASIS_MODEL_PLATFORM` | `ollama` | 模型服务平台 |
+| `OASIS_MODEL_TYPE` | `qwen2.5:14b` | 模型名称 |
+| `OASIS_MODEL_BASE_URL` | `http://localhost:11434/v1` | OpenAI-compatible base URL |
+| `OASIS_MODEL_TIMEOUT` | `300` | 单次模型调用超时时间 |
+
+本地 Ollama 示例：
+
+```bash
+ollama list
+export OASIS_MODEL_TYPE=qwen2.5:3b
+export OASIS_MODEL_TIMEOUT=600
+```
+
+如果只是验证流程，可以使用 `--stub-model`。stub model 不调用真实 LLM，只适合检查配置、事件队列、数据库写入和网页链路。
+
+## 3. Run the CLI Example
+
+最快的验证方式是运行示例脚本：
+
+```bash
+python examples/scenario_event_simulation.py \
+  --profile-path data/twitter_dataset/anonymous_topic_200_1h/False_Business_0.csv \
+  --db-path data/scenario_event_simulation.db \
+  --steps 10 \
+  --llm-agents 5
+```
+
+参数说明：
+
+| Argument | Meaning |
+| --- | --- |
+| `--profile-path` | OASIS Twitter 用户画像 CSV |
+| `--db-path` | 输出 SQLite 数据库路径 |
+| `--steps` | 总模拟轮数 |
+| `--step-minutes` | 每轮对应的模拟分钟数 |
+| `--start-time` | 模拟开始时间 |
+| `--llm-agents` | 每轮激活多少个 LLM agent |
+| `--kol-ratio` | KOL 比例 |
+| `--kol-active-multiplier` | KOL 被激活权重倍率 |
+| `--stub-model` | 使用测试模型，不调用真实 LLM |
+
+建议先用较小的 `--llm-agents` 验证真实模型速度。`200 agents * 10 steps` 意味着 2000 次 LLM 决策，如果使用大模型会非常慢。
+
+## 4. Run from Python
+
+你也可以直接在 Python 中构造场景：
+
+```python
+import asyncio
+
+from oasis.scenario import (
+    KOLConfig,
+    NewsEvent,
+    NodeControlEvent,
+    ScenarioConfig,
+    ScenarioRunner,
+    ScenarioSimulationConfig,
+)
+
+
+async def main():
+    config = ScenarioConfig(
+        name="controlled_news_experiment",
+        database_path="data/controlled_news_experiment.db",
+        profile_path=(
+            "data/twitter_dataset/anonymous_topic_200_1h/"
+            "False_Business_0.csv"
+        ),
+        simulation=ScenarioSimulationConfig(
+            total_steps=10,
+            step_minutes=10,
+            start_time="2026-01-01T09:00:00",
+            max_llm_agents_per_step=10,
+            random_seed=42,
+        ),
+        kol=KOLConfig(
+            ratio=0.15,
+            active_multiplier=2.0,
+            exposure_multiplier=1.5,
+            post_tendency=1.5,
+        ),
+        events=[
+            NewsEvent(
+                step=0,
+                content="News update: a public incident is drawing attention.",
+            ),
+            NodeControlEvent(
+                step=1,
+                agent_id=0,
+                action_type="create_post",
+                args={"content": "I am watching the timeline closely."},
+            ),
+        ],
+    )
+
+    runner = await ScenarioRunner.from_config(config)
+    results = await runner.run()
+    await runner.close()
+
+    for result in results:
+        print(result.metrics)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+## 5. Run the FastAPI Service
+
+启动后端：
+
+```bash
+uvicorn oasis.scenario.api:app --host 127.0.0.1 --port 8000
+```
+
+打开 API 文档：
+
+```text
+http://127.0.0.1:8000/docs
+```
+
+创建场景：
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/scenarios \
+  -H "Content-Type: application/json" \
+  -d '{
+    "stub_model": true,
+    "config": {
+      "name": "api_demo",
+      "database_path": "data/api_demo.db",
+      "profile_path": "data/twitter_dataset/anonymous_topic_200_1h/False_Business_0.csv",
+      "simulation": {
+        "total_steps": 10,
+        "step_minutes": 10,
+        "start_time": "2026-01-01T09:00:00",
+        "max_llm_agents_per_step": 5
+      },
+      "audience": {
+        "enabled": true,
+        "kol_profile_path": "data/twitter_dataset/anonymous_topic_200_1h/False_Business_0.csv",
+        "kol_count": 20,
+        "ordinary_count": 40,
+        "generated_user_source": "oasis_reddit_generator",
+        "generated_user_seed": 42,
+        "generator_max_workers": 4
+      },
+      "kol": {
+        "min_followers": 10000,
+        "max_followers": 100000,
+        "active_multiplier": 2.0,
+        "exposure_multiplier": 1.5,
+        "post_tendency": 1.5
+      },
+      "events": [
+        {
+          "type": "news_event",
+          "step": 0,
+          "content": "News update: a public incident is drawing attention."
+        }
+      ]
+    }
+  }'
+			```
+
+		其中 `audience.enabled=true` 时，`kol_profile_path` 指向 KOL 候选 CSV，这个文件里的用户都被视为 KOL 候选；系统会按 `kol_count` 抽样入库，再用 `oasis_reddit_generator` 生成 `ordinary_count` 个普通用户。普通用户 generator 默认连接本地 Ollama OpenAI-compatible 接口，使用 `OASIS_GENERATOR_MODEL`、`OASIS_MODEL_TYPE` 或默认 `qwen2.5:14b`。不配置 `audience` 时，旧流程仍按 `profile_path` 加载所有用户，并按 `kol.ratio` 抽样 KOL。
+
+单步运行：
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/scenarios/{scenario_id}/step
+```
+
+后台运行完整模拟：
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/scenarios/{scenario_id}/start
+```
+
+查询状态和结果：
+
+```bash
+curl http://127.0.0.1:8000/api/scenarios/{scenario_id}/status
+curl http://127.0.0.1:8000/api/scenarios/{scenario_id}/metrics
+curl http://127.0.0.1:8000/api/scenarios/{scenario_id}/posts
+```
+
+## 6. Add Runtime Events
+
+运行中追加新闻事件：
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/scenarios/{scenario_id}/events \
+  -H "Content-Type: application/json" \
+  -d '{
+    "event": {
+      "type": "news_event",
+      "content": "Breaking update: new evidence has been released."
+    }
+  }'
+```
+
+运行中追加节点控制：
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/scenarios/{scenario_id}/events \
+  -H "Content-Type: application/json" \
+  -d '{
+    "event": {
+      "type": "node_control",
+      "agent_id": 3,
+      "action_type": "create_post",
+      "args": {
+        "content": "I want to add context before people jump to conclusions."
+      }
+    }
+  }'
+```
+
+如果不传 `step` 或 `time`，runtime event 会在当前 step 执行。
+
+## 7. Run the Web Console
+
+先启动后端：
+
+```bash
+uvicorn oasis.scenario.api:app --host 127.0.0.1 --port 8000
+```
+
+再启动前端：
+
+```bash
+cd web/scenario-console
+npm run dev
+```
+
+打开：
+
+```text
+http://127.0.0.1:5173/
+```
+
+网页控制台支持：
+
+- 配置 profile、数据库路径、步数、每轮 LLM agent 数
+- 配置 KOL 参数
+- 添加初始新闻事件和节点控制事件
+- 创建场景并单步运行或连续运行
+- 暂停、继续和关闭场景
+- 运行中追加节点控制事件
+- 查看每轮 metrics 和最新帖子
+
+## 8. Inspect the Database
+
+每次模拟结果都会写入 SQLite 数据库。重点表包括：
+
+| Table | Meaning |
+| --- | --- |
+| `user` | 平台用户，包括普通用户、KOL 和 `news_source` |
+| `post` | 新闻投放、节点控制发帖和 LLM 发帖 |
+| `trace` | 所有 agent 动作轨迹 |
+| `scenario_event` | 场景事件定义 |
+| `event_execution_log` | 事件执行结果 |
+| `scenario_agent_profile` | agent 角色和 KOL 参数 |
+| `step_metrics` | 每轮聚合指标 |
+
+快速查看表数量：
+
+```bash
+sqlite3 data/scenario_event_simulation.db \
+  "select 'post', count(*) from post union all select 'trace', count(*) from trace union all select 'step_metrics', count(*) from step_metrics;"
+```
+
+## 9. Practical Performance Notes
+
+真实模型耗时主要取决于每轮激活的 LLM agent 数量：
+
+- `--llm-agents 0` 只跑事件和平台逻辑，适合验证配置。
+- `--llm-agents 5` 或 `10` 适合先测本机模型速度。
+- `--llm-agents 200` 且 `--steps 10` 会触发 2000 次 LLM 决策，大模型可能需要很久。
+
+开发和调试时推荐：
+
+```bash
+python examples/scenario_event_simulation.py \
+  --steps 3 \
+  --llm-agents 2 \
+  --stub-model
+```
+
+确认流程没问题后，再去掉 `--stub-model` 并逐步提高 `--llm-agents`。

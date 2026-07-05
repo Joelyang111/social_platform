@@ -1,0 +1,160 @@
+---
+title: 'Scenario Extension Overview'
+description: 'Architecture and execution flow of the OASIS scenario extension'
+---
+
+# OASIS 场景扩展架构
+
+场景扩展层位于 OASIS 原有模拟引擎之上。它负责把实验配置、事件队列、KOL 参数、节点控制、运行时 API 和分析指标组织起来，然后把具体社交动作交给原有 `OasisEnv` 和 `Platform` 执行。
+
+```mermaid
+flowchart LR
+  A["ScenarioConfig"] --> B["ScenarioRunner"]
+  C["ScenarioEventQueue"] --> B
+  D["KOLConfig"] --> B
+  B --> E["OasisEnv"]
+  E --> F["SocialAgent"]
+  E --> G["Platform"]
+  G --> H["SQLite Database"]
+  I["FastAPI"] --> B
+  J["Web Console"] --> I
+```
+
+## Core Modules
+
+| Module | Responsibility |
+| --- | --- |
+| `config.py` | 定义 `ScenarioConfig`、`KOLConfig`、`NewsEvent`、`NodeControlEvent` |
+| `event_queue.py` | 按 step 或 time 归一化事件，并在每轮取出 due events |
+| `agent_params.py` | 创建 `news_source`，给普通 agent 和 KOL 写入角色参数 |
+| `runner.py` | 编排 reset、事件执行、LLM agent 激活、指标采集和数据库写入 |
+| `persistence.py` | 创建并写入 scenario 相关表 |
+| `metrics.py` | 从平台数据库汇总每轮帖子、评论、点赞、转发和角色维度指标 |
+| `api.py` | 暴露创建、启动、暂停、单步、追加事件和查询结果的 HTTP API |
+
+## Agent Roles
+
+场景扩展当前有三类角色：
+
+| Role | Meaning | Implementation |
+| --- | --- | --- |
+| `ordinary` | 普通用户 | 原有 `SocialAgent`，没有额外 KOL 行为提示 |
+| `kol` | 关键意见领袖 | 原有 `SocialAgent`，附加 KOL 参数和 prompt note |
+| `news_source` | 新闻投放账号 | 固定系统账号，用于发布新闻事件 |
+
+KOL 和普通用户不是两个独立 class。它们都走同一套 agent 框架，只是实验层会记录并影响这些参数：
+
+- `ratio`: KOL 在真实用户中的比例
+- `min_followers` / `max_followers`: KOL 粉丝量范围
+- `active_multiplier`: KOL 被选中激活的权重倍率
+- `exposure_multiplier`: 后续可用于曝光或推荐策略扩展的参数
+- `post_tendency`: 后续可用于发帖倾向建模的参数
+- `prompt_note`: 写入 KOL system prompt 的角色提示
+
+## News Events
+
+新闻事件由 `NewsEvent` 表示：
+
+```python
+NewsEvent(
+    step=0,
+    content="News update: a new public incident is drawing attention."
+)
+```
+
+执行时，runner 会把它转换为：
+
+```python
+ManualAction(
+    action_type=ActionType.CREATE_POST,
+    action_args={"content": event.content},
+)
+```
+
+动作执行者是固定系统账号 `news_source`。因此新闻在数据库中就是一条普通 `post`，可以被推荐、点赞、评论、引用和转发。
+
+## Node Control
+
+节点控制由 `NodeControlEvent` 表示：
+
+```python
+NodeControlEvent(
+    step=1,
+    agent_id=0,
+    action_type="create_post",
+    args={"content": "I am watching this incident closely."},
+)
+```
+
+执行时，runner 会找到指定 `agent_id`，并通过 `perform_action_by_data` 执行一个确定性动作。它不经过 LLM 决策，但仍然经过原有 `SocialAction` 和 `Platform`，所以数据库副作用与 LLM 动作一致。
+
+常用动作包括：
+
+| Action | Required args |
+| --- | --- |
+| `create_post` | `{"content": "..."}` |
+| `create_comment` | `{"post_id": 1, "content": "..."}` |
+| `like_post` | `{"post_id": 1}` |
+| `repost` | `{"post_id": 1}` |
+| `quote_post` | `{"post_id": 1, "quote_content": "..."}` |
+| `follow` | `{"followee_id": 1}` |
+
+具体可用动作来自 `oasis.social_platform.typing.ActionType`。
+
+## Event Queue
+
+事件可以用两种方式调度：
+
+| Field | Example | Meaning |
+| --- | --- | --- |
+| `step` | `3` | 在第 3 轮执行 |
+| `time` | `"2026-01-01T09:30:00"` | 根据 `start_time` 和 `step_minutes` 转换为对应 step |
+
+运行中通过 API 或 `ScenarioRunner.add_event()` 追加事件时，如果没有传 `step` 或 `time`，事件会被安排在当前 step；如果传入了已经过去的 step，runner 会把它夹到当前 step，避免事件永远无法执行。
+
+## Step Execution Flow
+
+每个 scenario step 的执行顺序是：
+
+1. 计算当前模拟时间。
+2. 从 `ScenarioEventQueue` 取出当前 step 到期的事件。
+3. 把 `NewsEvent` 和 `NodeControlEvent` 转成 `ManualAction`。
+4. 调用 `env.step(..., advance_clock=False)` 执行控制动作。
+5. 根据 KOL 活跃权重选择本轮 LLM agent。
+6. 调用 `env.step(..., advance_clock=True)` 执行 LLM 行为并推进时间。
+7. 汇总 `step_metrics`。
+8. 写入 scenario 事件日志和指标。
+
+这个顺序保证了“先控制，再让 agent 观察和反应”。同一轮里的新闻投放和节点控制可以影响该轮 LLM agent 看到的内容。
+
+## Persistence
+
+除了 OASIS 原有表，例如 `user`、`post`、`comment`、`trace`，场景扩展会新增：
+
+| Table | Content |
+| --- | --- |
+| `scenario_event` | 预设事件和运行时追加事件 |
+| `event_execution_log` | 每个事件在对应 step 的执行结果 |
+| `scenario_agent_profile` | agent 的角色、KOL 参数和实验画像 |
+| `step_metrics` | 每轮聚合指标 |
+
+这些表让一次模拟可以被复盘：你能看到事件何时被定义、何时被执行、哪些 agent 被激活，以及每轮传播指标如何变化。
+
+## API and Web Console
+
+FastAPI 服务暴露以下主要接口：
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/scenarios` | 创建场景 |
+| `POST` | `/api/scenarios/{id}/start` | 后台跑完整模拟 |
+| `POST` | `/api/scenarios/{id}/step` | 单步执行 |
+| `POST` | `/api/scenarios/{id}/pause` | 暂停 |
+| `POST` | `/api/scenarios/{id}/resume` | 继续 |
+| `POST` | `/api/scenarios/{id}/events` | 运行中追加事件 |
+| `GET` | `/api/scenarios/{id}/status` | 查询状态 |
+| `GET` | `/api/scenarios/{id}/metrics` | 查询每轮指标 |
+| `GET` | `/api/scenarios/{id}/posts` | 查询最新帖子 |
+
+网页控制台位于 `web/scenario-console`，通过 Vite proxy 访问 FastAPI。它提供实验前配置、运行控制、运行时节点控制和结果分析视图。
+
